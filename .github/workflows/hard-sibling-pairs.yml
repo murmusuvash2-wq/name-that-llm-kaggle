@@ -1,0 +1,92 @@
+name: Hard sibling pair screening
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pair:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pair_id: glm53_vs_glm53flash
+            pair_a: glm-5.3
+            pair_b: glm-5.3-flash
+          - pair_id: gpt56_luna_vs_sol
+            pair_a: gpt-5.6-luna
+            pair_b: gpt-5.6-sol
+          - pair_id: gpt56_luna_vs_terra
+            pair_a: gpt-5.6-luna
+            pair_b: gpt-5.6-terra
+          - pair_id: gpt56_sol_vs_terra
+            pair_a: gpt-5.6-sol
+            pair_b: gpt-5.6-terra
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: janaiworkspace
+      PAIR_ID: ${{ matrix.pair_id }}
+      PAIR_A: ${{ matrix.pair_a }}
+      PAIR_B: ${{ matrix.pair_b }}
+      KERNEL_REF: janaiworkspace/hard-${{ matrix.pair_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip kaggle six
+      - name: Prepare parameterized notebook
+        run: |
+          mkdir -p "kaggle_pair_${PAIR_ID}"
+          python - <<'PY'
+          import json, os
+          src='notebooks/hard-sibling-pair-template.ipynb'
+          out=f'kaggle_pair_{os.environ["PAIR_ID"]}/hard-sibling-pair.ipynb'
+          nb=json.load(open(src))
+          def walk(x):
+              if isinstance(x,str):
+                  return (x.replace('__PAIR_A__',os.environ['PAIR_A'])
+                           .replace('__PAIR_B__',os.environ['PAIR_B'])
+                           .replace('__PAIR_ID__',os.environ['PAIR_ID']))
+              if isinstance(x,list): return [walk(v) for v in x]
+              if isinstance(x,dict): return {k:walk(v) for k,v in x.items()}
+              return x
+          json.dump(walk(nb),open(out,'w'),indent=1)
+          meta={"title":f"Hard Pair {os.environ['PAIR_ID']}","id":f"{os.environ['KAGGLE_USERNAME']}/hard-{os.environ['PAIR_ID']}","code_file":"hard-sibling-pair.ipynb","language":"python","kernel_type":"notebook","is_private":True,"enable_gpu":False,"enable_internet":False,"dataset_sources":["gtuli12/ntl-own-pool"],"competition_sources":["name-that-llm"],"kernel_sources":[],"model_sources":[]}
+          json.dump(meta,open(f'kaggle_pair_{os.environ["PAIR_ID"]}/kernel-metadata.json','w'),indent=2)
+          PY
+      - name: Push diagnostic kernel
+        run: kaggle kernels push -p "kaggle_pair_${PAIR_ID}"
+      - name: Wait and collect
+        run: |
+          set -o pipefail
+          mkdir -p "pair-output-${PAIR_ID}"
+          done_flag=false
+          for i in $(seq 1 300); do
+            s="$(timeout 90s kaggle kernels status "$KERNEL_REF" 2>&1 || true)"; echo "${PAIR_ID} status $i/300: $s"
+            if echo "$s" | grep -qiE 'COMPLETE|SUCCESS'; then done_flag=true; break; fi
+            if echo "$s" | grep -qiE 'ERROR|CANCEL|FAILED'; then exit 1; fi
+            sleep 60
+          done
+          [ "$done_flag" = true ]
+          kaggle kernels output "$KERNEL_REF" -p "pair-output-${PAIR_ID}"
+          test -f "pair-output-${PAIR_ID}/hard_pair_results.json"
+      - name: Validate result contract
+        run: |
+          python - <<'PY'
+          import json, os
+          d=json.load(open(f"pair-output-{os.environ['PAIR_ID']}/hard_pair_results.json"))
+          assert d['pair']==[os.environ['PAIR_A'],os.environ['PAIR_B']]
+          assert d['predeclared_promotion_margin']==0.010
+          assert len(d['thresholds'])==6
+          assert d['selected'] is None or d['selected']['delta_vs_no_specialist']>=0.010
+          print(json.dumps({k:d[k] for k in ['experiment','pair','base_balanced_accuracy','selected','elapsed_seconds']},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hard-pair-${{ matrix.pair_id }}
+          path: pair-output-${{ matrix.pair_id }}/
+          if-no-files-found: warn
